@@ -154,11 +154,70 @@ scopes = "read_products,write_products"
 ### File Upload (Staged Uploads)
 
 - Shopify 没有"直传"接口，必须走三步：`stagedUploadsCreate` → 上传到 GCS → `fileCreate` 注册。
-- **图片 vs 视频参数不同**：
-  - 图片：`resource: "FILE"`, `httpMethod: "POST"` → multipart form POST 到 GCS
-  - 视频：`resource: "VIDEO"`, `httpMethod: "PUT"` → POST multipart form 到 video-production GCS bucket
+- **上传协议由返回的 `parameters` 决定，不要死记**（verified 2026-05）：参数很多（policy/signature/success_action_status）→ multipart form POST，所有参数作为 form 字段、`file` 放最后；参数只有 `content_type` + `acl` → **直接 PUT**，这两个是 HTTP **header** 不是 form 字段（发 multipart 会 403 SignatureDoesNotMatch）。
+  ```python
+  # FILE 的 PUT 路径（Files/SVG/PDF）
+  req = urllib.request.Request(upload_url, data=body, method="PUT", headers={
+      "Content-Type": params.get("content_type", "image/jpeg"),
+      "Content-Length": str(len(body)),
+  })
+  ```
+- `resource` 选择：Content > Files 用 `FILE`（不是 `IMAGE`——那是产品媒体）；视频用 `VIDEO`（TUS/PUT）。
 - 视频和图片**必须分开 stage**，混在一起会导致视频 URL 无效（`fileCreate` 报 "Invalid video url"）。
 - 大文件（>20MB）上传可能 HTTP 400，用 PUT + VIDEO resource 可解决。
+- 上传完成后主题引用格式：图片 `shopify://shop_images/{filename}`，视频 `shopify://files/videos/{filename}`（视频须 status: READY 后引用才生效）。
+- **上传前查重须精确比对 URL 文件名**——Shopify 文件搜索按连字符分词，`cert-ce.webp` 搜索会误命中其他 cert-* 文件（verified 2026-07）。
+
+### CLI Theme Token vs OAuth App Token（能力差异）
+
+| 能力 | CLI theme token (`atkn_2.*`) | OAuth app token (`shpca_*`) |
+|------|----------------|-----------------|
+| Theme push/pull | ✅ | ✅ |
+| 产品 CRUD / 图片上传 | ✅ | ✅ |
+| 博客 / 菜单 / 政策 / 库存 / locations | ❌ | ✅ |
+
+CLI token 存于 `~/Library/Preferences/shopify-cli-kit-nodejs/config.json`，有效期几小时，只有 themes 相关 scope。**所有非 theme 的 Admin API 操作必须用 OAuth app token。**
+
+### 导航菜单管理（menuUpdate）
+
+**没有 `menuItemDelete`**——只能 `menuUpdate` 重写整个菜单的 items 列表：
+
+```graphql
+{ menus(first:10) { edges { node { id title handle items { id title url } } } } }
+
+mutation { menuUpdate(
+  id: "gid://shopify/Menu/xxx",
+  title: "Footer Help",
+  items: [
+    { title: "Shipping", type: SHOP_POLICY, resourceId: "gid://shopify/ShopPolicy/xxx" },
+    { title: "Blog", type: BLOG, resourceId: "gid://shopify/Blog/xxx" },
+    { title: "Our Story", type: HTTP, url: "https://store.myshopify.com/pages/our-story" }
+  ]
+) { menu { id items { title } } userErrors { field message } } }
+```
+
+每项必须有 `type`（`MenuItemType` 枚举）：`HTTP`（需 url）/ `SHOP_POLICY`、`COLLECTION`、`PRODUCT`、`PAGE`、`BLOG`、`ARTICLE`（需 resourceId）/ `FRONTPAGE` / `SEARCH`。
+
+### 博客与文章
+
+- 创建用 REST（GraphQL articleCreate 较新，REST 更稳）：`GET /blogs.json` 查 ID → `POST /blogs/{id}/articles.json`（title/body_html/tags/published）。
+- **封面图用 base64 attachment，不用 src URL**——`{"src": "https://..."}` 约 70% 被拒（"image is corrupt"）；抓字节转 base64 传 `{"attachment": "<b64>", "filename": "x.jpg"}` 可靠。
+- **`publishablePublish` 不接受 Blog GID**（RESOURCE_NOT_FOUND）。REST 创建的 blog 自动前台可见，无需发布；文章继承 blog 可见性，payload 设 `"published": true` 即可。
+
+### 店铺政策
+
+GraphQL `shopPolicyUpdate`（REST `/policies.json` 只读）：
+```graphql
+{ shop { shopPolicies { id type title } } }
+mutation { shopPolicyUpdate(shopPolicy: {
+  type: REFUND_POLICY,    # PRIVACY_POLICY / SHIPPING_POLICY / TERMS_OF_SERVICE / SUBSCRIPTION_POLICY
+  body: "<h2>Refund Policy</h2><p>...</p>"
+}) { shopPolicy { id } userErrors { field message } } }
+```
+
+### ProductInput.variants 已移除（2025-01+）
+
+`productCreate/productUpdate` 不再接受 `variants` 数组。迁移三选一：①`productSet`（原子，变体/选项内联）；②`productCreate` → `productVariantsBulkCreate` 两步；③**B2B 询盘站直接跳过变体**，SKU 存 metafield，Liquid 读 `product.metafields.<ns>.sku.value`——不结账的目录站最务实。
 
 ### Publishing
 
@@ -193,8 +252,14 @@ scopes = "read_products,write_products"
 
 **注意**：
 - `zonesToDelete` 在 `profile` 顶层，不在 `locationGroupsToUpdate` 内部
+- **`methodDefinitionsToDelete`（删运费档）也在 `profile` 顶层**，不在 `zonesToUpdate` 内部（放 zone 里报 `Field is not defined on DeliveryLocationGroupZoneInput`）。想改运费=顶层 `methodDefinitionsToDelete:[旧档id]` + 在 `zonesToUpdate[].methodDefinitionsToCreate` 建新档。
+- **改成"免邮"**（已验证 2026-08）：查现有 zone 默认有 `Standard $8`/`Express $15` + 一个 RateRangeCondition 的 $0 条件档 → 顶层删掉两个付费档 id，zone 里 create 一个 `{name:"Free Shipping", active:true, rateDefinition:{price:{amount:"0", currencyCode:"USD"}}}`。删父 method 会连带删它的 RateRangeCondition 子档。
 - `countries.provinces` 可精确控制州/省，用于排除 AK/HI/领地等
 - REST `DELETE /shipping_zones/{id}.json` 看似成功但实际不生效，用 GraphQL
+
+### Store details（Settings › General）无 API —— 只能后台手改（已验证 2026-08）
+
+**没有 `shopUpdate` mutation**：店名、法定/营业地址、电话、店铺联系邮箱（store contact email / sender email）都无法用 GraphQL 改，商家必须去 Admin › Settings › General 手动填。`shop` 只能读不能写这些。给客户配店铺时，这几项列进"你必须手动做"清单，别承诺 API 能设。（可 API 设的相邻项：产品/集合/政策 `shopPolicyUpdate`/运费 `deliveryProfileUpdate`/市场 `marketCreate`/菜单 `menuUpdate`——这些能设；Settings›General 的店铺身份信息不能。）
 
 ### Markets（市场）
 
